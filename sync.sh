@@ -25,6 +25,7 @@ targets=(
   "$root/php-sdk/tests/conformance"
   "$root/babelqueue-python/tests/conformance"
   "$root/babelqueue-go/testdata/conformance"
+  "$root/babelqueue-rust/testdata/conformance"
   "$root/babelqueue-node/test/conformance"
   "$root/babelqueue-java/src/test/resources/conformance"
   "$root/babelqueue-dotnet/tests/BabelQueue.Core.Tests/conformance"
