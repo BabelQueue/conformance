@@ -8,7 +8,8 @@ per-version prose history lives in `README.md` under "Suite version history".
 ## 1.12.0
 
 Governing decisions: `error-handling.md` §7 (a body whose `meta.schema_version` is unsupported is poison; Redis
-dead-letters poison unconditionally), `message-envelope.md` §8 rule 2. Found by the Rust SDK QA (scenario S5).
+dead-letters poison unconditionally), `message-envelope.md` §8 rule 2, ADR-0043 (the Redis DLQ key). Found by the Rust SDK QA
+(scenario S5) and the Redis-binding QA of plan `redis-versionless-poison`.
 
 ### Added
 
@@ -19,6 +20,16 @@ dead-letters poison unconditionally), `message-envelope.md` §8 rule 2. Found by
   that a transport reports such a reservation as poison, which the consumer then dead-letters raw in every
   configuration (`on_unknown_urn: delete` and dead-lettering off have no effect, error-handling §7). The `reserve`
   block description says so.
+- Blocks `redis_layout.dlq_key` (zset, three cases) and `redis_layout.legacy_dlq_key` (legacy, two cases) (ADR-0043, broker-bindings §1.1 / §1.7, error-handling §6; found by the Redis-binding QA of
+  plan `redis-versionless-poison`): the default Redis DLQ is an ordinary queue `<queue>.dlq` written with the layout of its
+  queue. Split by layout like the other `legacy_*` blocks, so a zset-only SDK (Laravel) omits `legacy_dlq_key` whole. Cases: `dlq-zset-failed-writes-prefixed-list-and-notify`, `dlq-zset-poison-writes-prefixed-list-and-notify`,
+  `dlq-zset-dotted-queue-writes-prefixed-list-and-notify` (zset: the list `queues:<queue>.dlq` and one token on
+  `queues:<queue>.dlq:notify`, nothing on the bare `<queue>.dlq`), `dlq-legacy-failed-writes-bare-list-without-notify` and
+  `dlq-legacy-poison-writes-bare-list-without-notify` (legacy: the bare `<queue>.dlq`, no notify list, nothing on
+  `queues:<queue>.dlq`). Each case drives one `dead_letter` step with the SDK's default DLQ naming and asserts counts only.
+  The case DSL grows additively: the `dead_letter` op takes an optional `reason` (`failed`, the default, or `poison`) and now
+  also runs in the zset layout; `expect` takes the optional counts `dlq_notify_count` and `other_layout_dlq_count`; the
+  existing `dlq_count` reads the DLQ list of the case's layout (it was only used in the legacy layout, where it is unchanged).
 
 ### Corrected
 
@@ -31,11 +42,15 @@ dead-letters poison unconditionally), `message-envelope.md` §8 rule 2. Found by
 
 ### Compatibility
 
-- No section, schema or script changed; `fetch.sh`, `sync.sh` and `schema/results.schema.json` are untouched. The wire
+- No section, schema or script changed (one new block inside `redis_layout`); `fetch.sh`, `sync.sh` and `schema/results.schema.json` are untouched. The wire
   envelope is unchanged (`schema_version: 1`). A Redis transport that reports a body without a supported
   `meta.schema_version` as `poison` already passes; one that delivers it fails the four new cases and must classify it
   as poison (a SDK fix, not a reason to skip). A runner that read `delivered` for the old sweep body needs no change
   beyond the vendored copy.
+- A Redis transport that writes the zset DLQ record anywhere but `<key_prefix><queue>.dlq` (+ `:notify`) fails the three
+  `dlq-zset-*` cases (Node `@babelqueue/redis` and Java `babelqueue-java-redis` wrote the bare `<queue>.dlq`) and must be
+  fixed, not skipped. A runner that claims 1.12.0 MUST run block `dlq_key` and, when the SDK implements the legacy layout,
+  `legacy_dlq_key`; one that implements only the older blocks does not claim 1.12.0. No existing case or expectation changes.
 - `CONFORMANCE_VERSION`, `manifest.json` `conformance_version` and `schema/results.example.json` are `1.12.0`. No tag
   or release asset yet.
 
