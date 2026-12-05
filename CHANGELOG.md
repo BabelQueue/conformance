@@ -5,6 +5,40 @@ All notable changes to the conformance suite. The version is `CONFORMANCE_VERSIO
 case that contradicted the contract, which a MINOR may correct and must list explicitly). The
 per-version prose history lives in `README.md` under "Suite version history".
 
+## 1.12.0
+
+Governing decisions: `error-handling.md` §7 (a body whose `meta.schema_version` is unsupported is poison; Redis
+dead-letters poison unconditionally), `message-envelope.md` §8 rule 2. Found by the Rust SDK QA (scenario S5).
+
+### Added
+
+- Four `redis_layout.reserve` cases, all `outcome: "poison"` with the raw body reaching the handler and the
+  `:reserved` member re-encoded with `attempts + 1` (the reserve Lua decodes these bodies): `schema-version-2-is-poison`
+  (explicit `meta.schema_version: 2`), `schema-version-missing-is-poison` (`meta` without `schema_version`),
+  `schema-version-null-is-poison` (`meta.schema_version: null`) and `meta-missing-is-poison` (no `meta`). They lock
+  that a transport reports such a reservation as poison, which the consumer then dead-letters raw in every
+  configuration (`on_unknown_urn: delete` and dead-lettering off have no effect, error-handling §7). The `reserve`
+  block description says so.
+
+### Corrected
+
+- `redis_layout.processing_sweep` case `sweep-runs-before-every-reserve`: the body (in the state, the expected
+  `handler_body`, `processing` and the deadline `raw`) had no `meta`; it now carries a valid `meta` with
+  `schema_version: 1` and a `trace_id`, keeping its non-canonical spacing. This is the one existing expectation that
+  changes, and it changes because it contradicted the contract: a body without `meta.schema_version` is unsupported and
+  therefore poison, so expecting `delivered` for it was wrong. The case's intent (the sweep runs before every reserve and
+  the swept body reaches the handler byte for byte) is unchanged.
+
+### Compatibility
+
+- No section, schema or script changed; `fetch.sh`, `sync.sh` and `schema/results.schema.json` are untouched. The wire
+  envelope is unchanged (`schema_version: 1`). A Redis transport that reports a body without a supported
+  `meta.schema_version` as `poison` already passes; one that delivers it fails the four new cases and must classify it
+  as poison (a SDK fix, not a reason to skip). A runner that read `delivered` for the old sweep body needs no change
+  beyond the vendored copy.
+- `CONFORMANCE_VERSION`, `manifest.json` `conformance_version` and `schema/results.example.json` are `1.12.0`. No tag
+  or release asset yet.
+
 ## 1.11.0
 
 Governing decisions: ADR-0040 (open producer-language tag). R2 plan (R2-E4), phase 02.

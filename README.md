@@ -673,6 +673,16 @@ the block's note). The three standalone transport repos (node-adapters, `babelqu
 
 ## Suite version history
 
+- **1.12.0** — error-handling.md §7 / message-envelope.md §8 rule 2 (Rust SDK QA, scenario S5).
+  Corrects the `redis_layout.processing_sweep` case `sweep-runs-before-every-reserve`: its body had no `meta`, so a
+  consumer that applies the contract's version gate at reservation reports it as `poison`, not `delivered`; the body now
+  carries a valid `meta` (`schema_version: 1`), still in deliberately non-canonical form (the only existing expectation
+  that changes, and it changes because it contradicted the contract). Adds four `redis_layout.reserve` cases
+  (`schema-version-2-is-poison`, `schema-version-missing-is-poison`, `schema-version-null-is-poison`,
+  `meta-missing-is-poison`): a zset reservation of a body whose `meta.schema_version` is not `1` is `poison`, which
+  Redis dead-letters in every configuration. No new section; `fetch.sh`, `sync.sh` and `schema/` (except the example's
+  version) are untouched. See `CHANGELOG.md`.
+
 - **1.11.0** — ADR-0040, R2-E4.
   Opens the producer-language tag: `meta.lang` and `dead_letter.lang` in `schema/message-envelope.schema.json` are
   now `^[a-z][a-z0-9-]*$` instead of the six-value enum (the schema is byte-identical to
