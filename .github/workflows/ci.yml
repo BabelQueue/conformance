@@ -927,6 +927,17 @@ jobs:
           def reject_constant(name):
               raise ValueError(f"non-JSON literal {name}")
 
+          def has_lone_surrogate(value):
+              # json.loads joins a valid escaped pair into one astral character, so a surrogate code point
+              # left in a decoded key or string is an unpaired escape (ADR-0045)
+              if isinstance(value, str):
+                  return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+              if isinstance(value, list):
+                  return any(has_lone_surrogate(v) for v in value)
+              if isinstance(value, dict):
+                  return any(has_lone_surrogate(k) or has_lone_surrogate(v) for k, v in value.items())
+              return False
+
           def identity_state(text):
               try:
                   value = json.loads(text, parse_constant=reject_constant)
@@ -934,6 +945,8 @@ jobs:
                   return "undecodable"
               if not isinstance(value, dict):
                   return "undecodable"
+              if has_lone_surrogate(value):
+                  return "undecodable"   # ADR-0045: a lone surrogate escape anywhere makes the body poison
               job, urn = value.get("job"), value.get("urn")
               if isinstance(job, str) and job.strip(" \t\n\r\f\v") != "":
                   return "identity"
@@ -987,9 +1000,8 @@ jobs:
           pe = manifest["pulsar_exhaustion"]["cases"]
           names_unique("pulsar_exhaustion", pe)
 
-          def settle(c, writer=True):
-              # writer=False models an SDK without a DLQ writer: the PHP Dispatcher without a DeadLetterPublisher
-              # (dead_letter false), where nothing can be written (ADR-0036 decision 3)
+          def settle(c):
+              # since 1.13.0 (ADR-0044 decision 4) dead_letter false means nothing is written, for every SDK
               bq = c.get("bq_attempts")
               if bq is not None:
                   assert isinstance(bq, str) and re.fullmatch(r"[0-9]+", bq), f"{c['name']!r}: bq_attempts is a string of digits"
@@ -1002,15 +1014,14 @@ jobs:
               assert mx >= 1, f"{c['name']!r}: a max_attempts below 1 is not a case"
               strategy, dl, kind = c.get("on_unknown_urn", "fail"), c["dead_letter"], c["kind"]
               assert strategy in ("fail", "delete", "release", "dead_letter"), f"{c['name']!r}: unknown strategy"
-              no_writer = (not writer) and not dl
               bounded = {"outcome": "retry"} if counted < mx else (
                   {"outcome": "dlq", "reason": "failed" if kind == "failed" else "unknown_urn", "dead_letter_attempts": counted}
                   if dl else {"outcome": "drop"})
               if kind == "poison":
                   if strategy == "delete":
                       return {"outcome": "drop"}
-                  if strategy == "dead_letter":  # writes the record where a DLQ writer exists, whatever the setting says
-                      return {"outcome": "drop"} if no_writer else {"outcome": "dlq", "reason": "poison"}
+                  if strategy == "dead_letter":  # writes only with dead-lettering on; off is a terminal drop (ADR-0044 decision 4)
+                      return {"outcome": "dlq", "reason": "poison"} if dl else {"outcome": "drop"}
                   if dl:  # strategy fail / release: dead-lettering on is a poison record, never a retry
                       return {"outcome": "dlq", "reason": "poison"}
                   return {"outcome": "retry"} if counted < mx else {"outcome": "drop"}
@@ -1018,8 +1029,8 @@ jobs:
                   assert strategy != "release", f"{c['name']!r}: unknown_urn with release is not a case (unknown_urn_release_delay known gap)"
                   if strategy == "delete":
                       return {"outcome": "drop"}
-                  if strategy == "dead_letter":  # direct dead-letter, or drop + log without a writer
-                      return {"outcome": "drop"} if no_writer else {"outcome": "dlq", "reason": "unknown_urn"}
+                  if strategy == "dead_letter":  # direct dead-letter with dead-lettering on; off is a terminal drop (ADR-0044 decision 4)
+                      return {"outcome": "dlq", "reason": "unknown_urn"} if dl else {"outcome": "drop"}
                   return bounded
               assert kind == "failed" and strategy == "fail", f"{c['name']!r}: a failing handler has no unknown-URN strategy"
               return bounded
@@ -1034,14 +1045,10 @@ jobs:
               else:
                   assert isinstance(case.get("body_attempts"), int) and case["body_attempts"] >= 0, f"pulsar_exhaustion {case['name']!r}: body_attempts"
               expect = dict(case["expect"])
-              no_writer = expect.pop("outcome_no_writer", None)
-              assert expect == settle(case), f"pulsar_exhaustion {case['name']!r}: {expect} disagrees with the ADR-0036 decision {settle(case)}"
-              # outcome_no_writer: present exactly on the rows where an SDK without a DLQ writer settles differently
-              want_nw = settle(case, writer=False)["outcome"]
-              if want_nw != expect["outcome"]:
-                  assert no_writer == want_nw, f"pulsar_exhaustion {case['name']!r}: outcome_no_writer must be {want_nw!r}, got {no_writer!r}"
-              else:
-                  assert no_writer is None, f"pulsar_exhaustion {case['name']!r}: outcome_no_writer is only for a row whose result differs without a writer"
+              # since 1.13.0 (ADR-0044 decision 4) dead_letter false means nothing is written in every SDK, so no row
+              # distinguishes "setting off" from "no writer": outcome_no_writer is gone from this section
+              assert "outcome_no_writer" not in expect, f"pulsar_exhaustion {case['name']!r}: outcome_no_writer left this section in 1.13.0"
+              assert expect == settle(case), f"pulsar_exhaustion {case['name']!r}: {expect} disagrees with the ADR-0036 / ADR-0044 decision {settle(case)}"
               total += 1
           # every outcome, kind, strategy and reason is covered
           assert {c["expect"]["outcome"] for c in pe} == {"retry", "dlq", "drop"}, "pulsar_exhaustion: retry, dlq and drop must all be covered"
@@ -1050,9 +1057,12 @@ jobs:
           assert {c["expect"].get("reason") for c in pe if c["expect"]["outcome"] == "dlq"} == {"failed", "unknown_urn", "poison"}, "pulsar_exhaustion: every dlq reason must be covered"
           assert any("bq_attempts" in c for c in pe) and any(c["redelivery_count"] > c.get("body_attempts", 0) for c in pe), \
               "pulsar_exhaustion: the reconciliation inputs (bq_attempts, redelivery_count) must be exercised"
-          assert {c["name"] for c in pe if "outcome_no_writer" in c["expect"]} == {
-              "poison-dead-letter-strategy-dlq-off-dead-letters", "unknown-urn-dead-letter-strategy-dlq-off-dead-letters-directly"}, \
-              "pulsar_exhaustion: outcome_no_writer belongs on the two dead_letter-strategy rows with dead-lettering off (ADR-0036)"
+          # ADR-0044 decision 4: the dead_letter strategy with dead-lettering off is a drop, never a dlq row
+          assert {c["name"] for c in pe if c.get("on_unknown_urn") == "dead_letter" and not c["dead_letter"] and c["expect"]["outcome"] == "drop"} == {
+              "poison-dead-letter-strategy-dlq-off-drops", "unknown-urn-dead-letter-strategy-dlq-off-drops"}, \
+              "pulsar_exhaustion: the two dead_letter-strategy rows with dead-lettering off must expect drop (ADR-0044 decision 4)"
+          assert not [c["name"] for c in pe if c.get("on_unknown_urn") == "dead_letter" and not c["dead_letter"] and c["expect"]["outcome"] != "drop"], \
+              "pulsar_exhaustion: a dead_letter strategy row with dead-lettering off must not write a record"
           for kind in ("poison", "unknown_urn"):
               assert {c["dead_letter"] for c in pe if c["kind"] == kind and c.get("on_unknown_urn") == "dead_letter"} == {True, False}, \
                   f"pulsar_exhaustion: the dead_letter strategy must be covered with dead-lettering on and off for {kind}"
@@ -1077,13 +1087,14 @@ jobs:
           for b in BINDINGS:
               assert sections[f"version_gate_{b}"] == {"scope": b}, f"version_gate_{b}: the section's scope is exactly {b!r}"
 
-          def settle(c, binding, writer=True):
-              # Decision 1, rules 2-5. writer=False models an SDK in which dead_letter off means no DLQ writer exists.
+          def settle(c, binding):
+              # Decision 1, rules 2-5, as amended by ADR-0044 decision 4 (1.13.0): dead_letter off means nothing is written
+              # in every SDK, so the dead_letter strategy with dead-lettering off takes rule 3 like fail / release.
               strategy = c.get("on_unknown_urn", "fail")
               on = c["dead_letter"] == "on"
               if strategy == "delete":
                   return "ack"                                           # rule 2
-              if not on and (strategy != "dead_letter" or not writer):   # rule 3 (and the no-writer dead_letter rule)
+              if not on:                                                 # rule 3
                   return "native" if binding in ("sqs", "asb") else "ack"
               return "dlq_raw" if c.get("dlq_write", "ok") == "ok" else "unsettled"   # rules 4 and 5
 
@@ -1107,23 +1118,19 @@ jobs:
                   if "bq_attempts" in c:
                       assert isinstance(c["bq_attempts"], str) and c["bq_attempts"].isdigit(), f"{n}: bq_attempts is a string of digits"
                   exp = c["expect"]
-                  assert set(exp) <= {"outcome", "record", "outcome_no_writer"} and "outcome" in exp, f"{n}: expect members {sorted(exp)}"
+                  assert set(exp) <= {"outcome", "record"} and "outcome" in exp, f"{n}: expect members {sorted(exp)} (outcome_no_writer left the section in 1.13.0)"
                   assert exp["outcome"] in ("ack", "dlq_raw", "unsettled", "native"), f"{n}: outcome"
                   assert exp["outcome"] == settle(c, b), f"{n}: outcome {exp['outcome']} but the rule gives {settle(c, b)}"
                   # dlq_write is present exactly on the rows that write a record (outcome dlq_raw or unsettled) and on the
-                  # dead_letter-with-dead_letter-off rows (a writable DLQ target writes there; outcome_no_writer covers the rest)
+                  # dead_letter-with-dead_letter-off rows, where it is an input that must not matter (ADR-0044 decision 4)
                   dl_off_strategy = c.get("on_unknown_urn") == "dead_letter" and c["dead_letter"] == "off"
                   assert ("dlq_write" in c) == (writes(c, b) or dl_off_strategy), f"{n}: dlq_write must be present exactly on rows that write"
                   # the byte-for-byte record expectation is on every dlq_raw row and only there
                   assert ("record" in exp) == (exp["outcome"] == "dlq_raw"), f"{n}: expect.record belongs on dlq_raw rows only"
                   assert exp.get("record", "incoming_body") == "incoming_body", f"{n}: expect.record"
-                  # outcome_no_writer exactly on strategy dead_letter + off, and it is the reference no-writer result
-                  no_writer = settle(c, b, writer=False)
+                  # the dead_letter strategy with dead-lettering off writes nothing, so it carries neither a record nor a write result that matters
                   if dl_off_strategy:
-                      assert exp.get("outcome_no_writer") == no_writer, f"{n}: outcome_no_writer must be {no_writer!r}, got {exp.get('outcome_no_writer')!r}"
-                  else:
-                      assert "outcome_no_writer" not in exp, f"{n}: outcome_no_writer is only for the dead_letter strategy with dead-lettering off"
-                      assert no_writer == exp["outcome"], f"{n}: only a no-writer row may change without a writer"
+                      assert exp["outcome"] == ("native" if b in ("sqs", "asb") else "ack"), f"{n}: dead_letter + off is rule 3 (ADR-0044 decision 4)"
                   total += 1
 
               # coverage: every strategy (absent counts as fail) x dead_letter setting has a row, a row that writes has both a
@@ -1138,7 +1145,8 @@ jobs:
                   f"version_gate_{b}: bq_attempts rows (dead-lettering on and off) missing"
               want = {"ack", "dlq_raw", "unsettled"} | ({"native"} if b in ("sqs", "asb") else set())
               assert {c["expect"]["outcome"] for c in cases} == want, f"version_gate_{b}: every outcome of the binding must be covered"
-              assert sum("outcome_no_writer" in c["expect"] for c in cases) == 2, f"version_gate_{b}: the dead_letter strategy with dead-lettering off needs a write-ok and a write-fails row"
+              dl_off_rows = [c for c in cases if c.get("on_unknown_urn") == "dead_letter" and c["dead_letter"] == "off"]
+              assert {c["dlq_write"] for c in dl_off_rows} == {"ok", "fails"}, f"version_gate_{b}: the dead_letter strategy with dead-lettering off needs a write-ok and a write-fails row (both settle alike)"
               inputs[b] = sorted(json.dumps({k: v for k, v in c.items() if k not in ("name", "expect")}, sort_keys=True) for c in cases)
 
               # incoming_bodies: raw-bytes probes for 'expect.record: incoming_body'. Each must differ from its canonical
@@ -1162,6 +1170,184 @@ jobs:
           assert all(inputs[b] == inputs["pulsar"] for b in BINDINGS), "version_gate_*: the four sections must hold the same case inputs"
           assert all(bodies_by_binding[b] == bodies_by_binding["pulsar"] for b in BINDINGS), "version_gate_*: the four sections must hold the same incoming_bodies"
           print(f"✓ version_gate_* agree with the ADR-0037 settle rule — {total} cases in {len(BINDINGS)} sections")
+          PY
+
+      - name: v1.13 sections agree with their reference oracles
+        run: |
+          python3 - <<'PY'
+          import json, re
+
+          manifest = json.load(open("manifest.json"))
+          total = 0
+
+          # ---- identity_verdict lone-surrogate rows (ADR-0045): an independent JSON-text scanner, not json.loads ----
+          def lone_surrogate(text):
+              # Walk the JSON text; inside a string a backslash starts an escape and `\\u` is followed by four hex digits.
+              # A high-surrogate escape must be IMMEDIATELY followed by a low-surrogate escape; a low one needs a high one
+              # right before it. An escaped backslash (`\\\\`) is not an escape start.
+              i, n, in_str, pending_high = 0, len(text), False, False
+              while i < n:
+                  ch = text[i]
+                  if not in_str:
+                      if ch == '"':
+                          in_str, pending_high = True, False
+                      i += 1
+                      continue
+                  if ch == '"':
+                      if pending_high:
+                          return True
+                      in_str = False
+                      i += 1
+                      continue
+                  if ch == "\\":
+                      if text[i + 1] == "u":
+                          unit = int(text[i + 2:i + 6], 16)
+                          i += 6
+                          if 0xD800 <= unit <= 0xDBFF:
+                              if pending_high:
+                                  return True
+                              pending_high = True
+                          elif 0xDC00 <= unit <= 0xDFFF:
+                              if not pending_high:
+                                  return True
+                              pending_high = False
+                          elif pending_high:
+                              return True
+                          continue
+                      if pending_high:
+                          return True
+                      i += 2
+                      continue
+                  if pending_high:
+                      return True
+                  i += 1
+              return False
+
+          iv = manifest["identity_verdict"]["cases"]
+          surrogate_rows = [c for c in iv if c["name"].startswith("surrogate ")]
+          assert len(surrogate_rows) >= 20, "identity_verdict: the ADR-0045 lone-surrogate rows are missing"
+          assert [c["name"] for c in iv[97:]] == [c["name"] for c in surrogate_rows], \
+              "identity_verdict: the lone-surrogate rows follow the first 97 cases and are the only rows after them"
+          BSL = chr(92)
+          bodies = [c["body"] for c in surrogate_rows]
+          assert len(bodies) == len(set(bodies)), "identity_verdict: every surrogate row needs its own body (no duplicated bodies)"
+          for c in surrogate_rows:
+              # a body that is meant to carry an escape must carry the TEXT backslash-u, not the character it would decode to
+              assert ("raw" in c["name"]) == (BSL + "u" not in c["body"]), f"identity_verdict {c['name']!r}: only the raw row may lack a backslash-u escape in its body"
+              assert set(c) == {"name", "body", "expect"} and c["expect"] in ("ok", "poison"), f"identity_verdict {c['name']!r}: shape"
+              want = "poison" if lone_surrogate(c["body"]) else "ok"
+              assert c["expect"] == want, f"identity_verdict {c['name']!r}: expect {c['expect']} but the surrogate rule says {want}"
+              obj = json.loads(c["body"])  # every surrogate row is well-formed JSON text with a valid identity apart from the rule
+              assert isinstance(obj, dict) and isinstance(obj.get("job"), str) and obj["job"].strip(), f"identity_verdict {c['name']!r}: needs a valid identity"
+              total += 1
+
+          # where the lone surrogate sits: every ADR-0045 position must be covered by a poison row
+          def surrogate_locations(obj):
+              def bad(v):
+                  return isinstance(v, str) and any(0xD800 <= ord(ch) <= 0xDFFF for ch in v)
+              found = set()
+              for k, v in obj.items():
+                  if k in ("job", "trace_id") and bad(v):
+                      found.add(k)
+                  elif k == "data" and isinstance(v, dict):
+                      for dk, dv in v.items():
+                          if bad(dk):
+                              found.add("data key")
+                          if bad(dv) or (isinstance(dv, list) and any(bad(x) or (isinstance(x, dict) and any(bad(y) for y in x.values())) for x in dv)):
+                              found.add("data value")
+                  elif k == "meta" and isinstance(v, dict) and any(bad(x) for x in v.values()):
+                      found.add("meta")
+                  elif k not in ("job", "trace_id", "data", "meta"):
+                      if bad(k):
+                          found.add("unknown key")
+                      if bad(v):
+                          found.add("unknown value")
+              return found
+          covered = set()
+          for c in surrogate_rows:
+              if c["expect"] == "poison":
+                  covered |= surrogate_locations(json.loads(c["body"]))
+          assert covered >= {"job", "trace_id", "data key", "data value", "meta", "unknown key", "unknown value"}, f"identity_verdict: lone-surrogate positions not covered: {sorted(covered)}"
+          # escape-level coverage: these exact escape texts must appear in the rows with the stated verdict
+          def has(text, verdict):
+              return any(text in c["body"] and c["expect"] == verdict for c in surrogate_rows)
+          for text, verdict in (
+              (BSL + "ud83d" + BSL + "ude00", "ok"), (BSL + "uD83D" + BSL + "uDE00", "ok"),
+              (BSL + "ud800" + BSL + "udc00" + BSL + "udbff" + BSL + "udfff", "ok"),
+              (BSL + "ud7ff" + BSL + "ue000", "ok"),
+              (BSL + "ud83d" + BSL + "ude00" + BSL + "ud800", "poison"), (BSL + "ud83d" + BSL + "ude00" + BSL + "udc00", "poison"),
+              (BSL + "ud800" + BSL + "ud83d" + BSL + "ude00", "poison"), (BSL + "ud800" + BSL + "u0041", "poison"),
+              (BSL + "udbff", "poison"), (BSL + "udfff", "poison"), (BSL + "uD800", "poison")):
+              assert has(text, verdict), f"identity_verdict: no {verdict} surrogate row carries the escape text {text!r}"
+          by_name = {c["name"]: c["expect"] for c in surrogate_rows}
+          for name, want in {
+              "surrogate lone high in data value": "poison", "surrogate lone low in data value": "poison",
+              "surrogate high then non-low escape in data value": "poison", "surrogate low then high in data value": "poison",
+              "surrogate lone high after an escaped backslash in data value": "poison",
+              "surrogate valid pair in data value": "ok", "surrogate valid pair uppercase hex in data value": "ok",
+              "surrogate first and last valid pair in data value": "ok", "surrogate valid pair in data member name": "ok",
+              "surrogate escaped backslash before surrogate-looking text in data value": "ok",
+              "surrogate code units just outside the range in data value": "ok", "surrogate raw non-BMP character in data value": "ok",
+          }.items():
+              assert by_name.get(name) == want, f"identity_verdict: row {name!r} must be {want}, got {by_name.get(name)!r}"
+          print(f"✓ identity_verdict lone-surrogate rows agree with the ADR-0045 scanner and the Python decoder — {len(surrogate_rows)} rows")
+
+          # ---- redis_layout.dlq_disabled / legacy_dlq_disabled (ADR-0044): shape and reason derivation ----------------
+          rl = manifest["redis_layout"]
+          assert "terminal" in rl["description"] and "logged" in rl["description"], "redis_layout description must document the terminal op and expect.logged"
+          REASON = {("handler_fails", None): "exhausted", ("unknown_urn", "fail"): "unknown_urn", ("unknown_urn", "dead_letter"): "dead_letter_disabled"}
+          triples = {}
+          for block, layout in (("dlq_disabled", "zset"), ("legacy_dlq_disabled", "legacy")):
+              assert set(rl[block]) == {"description", "cases"}, f"{block}: members {sorted(rl[block])}"
+              cases = rl[block]["cases"]
+              names = [c["name"] for c in cases]
+              assert len(names) == len(set(names)), f"{block}: duplicate case names"
+              seen = set()
+              for c in cases:
+                  n = f"redis_layout.{block} {c['name']!r}"
+                  assert set(c) == {"name", "source", "layout", "queue", "retry_after", "state", "steps"}, f"{n}: members {sorted(c)}"
+                  assert c["layout"] == layout and c["queue"] == "orders" and c["retry_after"] == 90, f"{n}: layout/queue/retry_after"
+                  terminal = c["steps"][-1]
+                  assert terminal["op"] == "terminal", f"{n}: the last step is the terminal step"
+                  assert set(terminal) <= {"op", "reservation", "trigger", "max_attempts", "dead_letter", "on_unknown_urn", "now", "expect"} \
+                      and {"op", "reservation", "trigger", "max_attempts", "dead_letter", "now", "expect"} <= set(terminal), f"{n}: terminal members {sorted(terminal)}"
+                  assert terminal["dead_letter"] is False and terminal["max_attempts"] == 3, f"{n}: dead-lettering off, max_attempts 3"
+                  trigger, strategy = terminal["trigger"], terminal.get("on_unknown_urn")
+                  assert trigger in ("handler_fails", "unknown_urn"), f"{n}: trigger"
+                  assert (strategy is None) == (trigger == "handler_fails"), f"{n}: on_unknown_urn belongs on unknown_urn rows only"
+                  key = (trigger, strategy)
+                  assert key in REASON, f"{n}: unsupported trigger/strategy {key}"
+                  expect = terminal["expect"]
+                  assert expect["logged"] == {"reason": REASON[key]}, f"{n}: logged.reason must be {REASON[key]!r}"
+                  assert all(expect[k] == 0 for k in ("ready_count", "dlq_count", "dlq_notify_count", "other_layout_dlq_count")), f"{n}: counts are all 0"
+                  if layout == "zset":
+                      assert [s["op"] for s in c["steps"]] == ["reserve", "terminal"] and terminal["reservation"] == c["steps"][0]["as"], f"{n}: reserve then terminal"
+                      assert c["steps"][0]["expect"] == {"outcome": "delivered"}, f"{n}: the reserve delivers"
+                      assert expect["reserved"] == [] and expect["delayed"] == [], f"{n}: reserved and delayed end empty"
+                      body = c["state"]["ready"][0]
+                      assert set(c["state"]) == {"ready", "notify"} and len(c["state"]["ready"]) == 1, f"{n}: state"
+                  else:
+                      assert [s["op"] for s in c["steps"]] == ["terminal"], f"{n}: one terminal step"
+                      body = c["state"]["processing"][0]
+                      dl = c["state"]["deadlines"]
+                      assert len(c["state"]["processing"]) == 1 and len(dl) == 1 and dl[0]["raw"] == body, f"{n}: one seeded item with its deadline"
+                      assert re.fullmatch(r"[0-9a-f]{32}", dl[0]["token"]) and terminal["reservation"] == {"token": dl[0]["token"], "raw": body}, f"{n}: reservation is the seeded member"
+                      assert expect["processing"] == [] and expect["deadlines"] == [], f"{n}: processing and deadlines end empty"
+                  doc = json.loads(body)
+                  assert doc["meta"]["schema_version"] == 1 and doc["meta"]["queue"] == "orders" and doc["meta"]["id"] and doc["trace_id"], f"{n}: the state body is a valid envelope with ids to find in the log"
+                  mapped = doc["job"] == "urn:bq:orders:created"
+                  assert mapped == (trigger == "handler_fails"), f"{n}: handler_fails rows use the mapped URN, unknown_urn rows an unmapped one"
+                  if REASON[key] in ("exhausted", "unknown_urn"):
+                      assert doc["attempts"] + 1 >= terminal["max_attempts"], f"{n}: the delivery must reach the cap (counted attempts = stored + 1)"
+                  seen.add(REASON[key])
+                  triples.setdefault(block, set()).add((key, REASON[key]))
+                  total += 1
+              assert seen == {"exhausted", "unknown_urn", "dead_letter_disabled"}, f"{block}: every reason must be covered, got {sorted(seen)}"
+          assert triples["dlq_disabled"] == triples["legacy_dlq_disabled"], "dlq_disabled and legacy_dlq_disabled must cover the same triggers"
+          assert manifest["sections"]["redis_layout"] == {"scope": "redis"}, "redis_layout stays a redis section"
+          print(f"✓ redis_layout.dlq_disabled / legacy_dlq_disabled agree with the ADR-0044 reason rule — {sum(len(rl[b]['cases']) for b in ('dlq_disabled', 'legacy_dlq_disabled'))} cases")
+
+          print(f"✓ v1.13 sections agree with their reference oracles — {total} cases")
           PY
 
       - name: Results schema is valid and its example conforms
