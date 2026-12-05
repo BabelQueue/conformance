@@ -51,6 +51,11 @@ dead-letters poison unconditionally), `message-envelope.md` §8 rule 2, ADR-0043
   `dlq-zset-*` cases (Node `@babelqueue/redis` and Java `babelqueue-java-redis` wrote the bare `<queue>.dlq`) and must be
   fixed, not skipped. A runner that claims 1.12.0 MUST run block `dlq_key` and, when the SDK implements the legacy layout,
   `legacy_dlq_key`; one that implements only the older blocks does not claim 1.12.0. No existing case or expectation changes.
+- Exception to "MUST run `dlq_key`" (ADR-0010, ADR-0033): a package whose Redis transport only publishes and has no consumer
+  (`php-sdk` `RedisTransport`) cannot drive the `reserve` step the cases start with; like the other behavioural blocks that need a
+  Redis consumer it reports each case of `dlq_key` as `skip`, citing ADR-0010/ADR-0033 (no Redis consumer; the consumer behaviour is
+  run by `babelqueue/laravel` against live Redis). The `dlq_key` description in `manifest.json` and the README row say so. The version
+  stays `1.12.0`.
 - `CONFORMANCE_VERSION`, `manifest.json` `conformance_version` and `schema/results.example.json` are `1.12.0`. No tag
   or release asset yet.
 
