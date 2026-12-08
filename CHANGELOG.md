@@ -5,6 +5,76 @@ All notable changes to the conformance suite. The version is `CONFORMANCE_VERSIO
 case that contradicted the contract, which a MINOR may correct and must list explicitly). The
 per-version prose history lives in `README.md` under "Suite version history".
 
+## 1.13.0
+
+Governing decisions: ADR-0044 (DLQ-disabled fate: a terminal drop is logged, SDK-side retry is bounded, the `dead_letter`
+strategy never writes with the DLQ off; ACTION_PLAN X-29), ADR-0045 (a lone surrogate escape in any JSON string is poison;
+ACTION_PLAN X-30), `error-handling.md` §3 / §6.1 / §7, `broker-bindings.md` §1.3 / §2.5 / §3.5 / §5.5 / §6.5 / §7.5,
+`message-envelope.md` §6.1. Found by the Rust SDK plan; plan `2026-12-05-x29-x30`, phase 01.
+
+### Added
+
+- Blocks `redis_layout.dlq_disabled` (zset layout) and `redis_layout.legacy_dlq_disabled` (legacy layout), three cases each
+  (`dlq-off-{zset,legacy}-handler-failure-at-cap-acks-and-logs-exhausted`, `…-unknown-urn-fail-at-cap-acks-and-logs-unknown-urn`,
+  `…-dead-letter-strategy-acks-and-logs-dead-letter-disabled`): with dead-lettering OFF the consumer acks the message, writes
+  no DLQ record, retries nothing and writes exactly one warning log whose `reason` is `exhausted`, `unknown_urn` or
+  `dead_letter_disabled`. The case DSL grows additively: the op `terminal` (`reservation`, `trigger` `handler_fails` |
+  `unknown_urn`, `max_attempts`, `dead_letter: false`, optional `on_unknown_urn`) and the expectation `logged: {reason}`
+  (a runner captures the SDK's warning records and asserts exactly one, with the reason, the `meta.id`, the `trace_id` and the
+  queue name). The runner contract is in the block descriptions and in the README, "Added in 1.13.0".
+- 30 `identity_verdict` rows (names start `surrogate `, after the existing 97): a surrogate `\uXXXX` escape that is not part
+  of a valid pair, in any string (a `data` value, a `data` member name, `job`, `trace_id`, `meta.id`, an unknown member's name
+  or value, a nested array), is `poison`: lone high, lone low, a high then a non-low escape or a literal character, a low then
+  a high, two highs, a lone high after a valid pair, the last high and last low code units, uppercase hex, a lone high after an
+  escaped backslash, a lone surrogate before or after a valid pair. `ok` rows pin the other side, every valid pair written as
+  escape text (never as the character it decodes to): valid pairs (both hex cases, two in a row, one between literal
+  characters, the first and last pair, in a member name and in `job`), an escaped backslash in front of surrogate-looking text, the code units just outside the range and a raw
+  non-BMP character. The first 92 rows still mirror `kafka_poison`, which is not extended.
+- `ci.yml` step "v1.13 sections agree with their reference oracles": an independent JSON-text scanner checks every
+  `surrogate ` row and the covered positions; the two new Redis blocks are checked for shape, for the reason rule
+  (`handler_fails` → `exhausted`, `unknown_urn` + `fail` → `unknown_urn`, `unknown_urn` + `dead_letter` →
+  `dead_letter_disabled`) and for reaching the cap (counted attempts = stored `attempts` + 1). The surrogate rows must carry
+  escape text (only the `raw` row may lack a backslash-u), keep distinct bodies, and cover the boundary, uppercase, pair-plus-lone
+  and escaped-backslash escape texts.
+
+### Changed
+
+- `pulsar_exhaustion`: the two `dead_letter`-strategy rows with dead-lettering off now expect `drop` and are renamed
+  `poison-dead-letter-strategy-dlq-off-dead-letters` → `poison-dead-letter-strategy-dlq-off-drops` and
+  `unknown-urn-dead-letter-strategy-dlq-off-dead-letters-directly` → `unknown-urn-dead-letter-strategy-dlq-off-drops`.
+  `expect.outcome_no_writer` leaves the section (no row carries it): `dead_letter: false` now means "nothing is written" for
+  every SDK. The section description is updated. The `ci.yml` oracles of `identity_verdict` (a lone surrogate is poison) and
+  `pulsar_exhaustion` follow.
+- `version_gate_pulsar`, `version_gate_artemis`, `version_gate_sqs`, `version_gate_asb` (ADR-0044 decision 4 amends ADR-0037
+  decision 1): the two `dead_letter`-strategy rows with dead-lettering off in each section (`dead-letter-dlq-off-write-ok`,
+  `dead-letter-dlq-off-write-fails`) expect `ack` (`pulsar`, `artemis`) or `native` (`sqs`, `asb`) instead of `dlq_raw` /
+  `unsettled`; `expect.record` and `expect.outcome_no_writer` leave those rows. Names, inputs and row counts are unchanged
+  (`dlq_write` stays and must not matter). The descriptions and the `ci.yml` oracle follow.
+
+### Compatibility
+
+- **Go and Python: the `pulsar_exhaustion` expectation changed** (the Rust runtime has the same behaviour but no Pulsar
+  runner). Their runtimes wrote a DLQ record for the `dead_letter` strategy with dead-lettering off; the two renamed rows now expect `drop`,
+  so a runner built on 1.12.0 fails them until the SDK drops and logs (ADR-0044 decision 4). The PHP `Dispatcher` and the
+  Java/.NET/Node Pulsar consumers already dropped. A runner that reads `outcome_no_writer` when present needs no change.
+  Every other existing expectation is untouched.
+- **`version_gate_*` expectations changed (owner decision 2026-12-05, ADR-0044 decision 4).** Go and Python wrote the raw body
+  to the DLQ for the `dead_letter` strategy with dead-lettering off (the `dlq_raw` / `unsettled` expectation); the eight rows now
+  expect `ack` / `native`, so a Go or Python runner on 1.13.0 fails them until the runtime drops (Pulsar, Artemis) or settles
+  natively (SQS, Azure Service Bus) and never writes. The Java, .NET, Node and PHP consumers already settled it so: their runners
+  (which read `outcome_no_writer` when present) pass on 1.12.0 and on 1.13.0 without a change, so their pins need not move for this.
+- `identity_verdict` has 30 more rows: an SDK whose core decoder accepts a lone surrogate escape (Go, Python, Java, Node before
+  their 1.13.0 releases) fails the poison rows and must reject the body (ADR-0045); .NET, Rust and PHP already pass. A runner
+  that keeps an expected-count table moves it from 97 to 127.
+- The Redis blocks need a live Redis and `BQ_REQUIRE_REDIS`, as every behavioural block does. A Redis runner that claims
+  1.13.0 MUST run `dlq_disabled` and, when the SDK implements the legacy layout, `legacy_dlq_disabled`; the exceptions
+  (`skip` with a cited ADR) are listed in the block descriptions: the `fail` row of a consumer without the strategy option
+  (ADR-0044), Laravel's `handler_fails` and `fail` rows (ADR-0037 decision 4, ADR-0044), a package with no Redis consumer
+  (ADR-0010/ADR-0033).
+- No section, schema or script changed; `fetch.sh`, `sync.sh` and `schema/results.schema.json` are untouched. The wire
+  envelope is unchanged (`schema_version: 1`). `CONFORMANCE_VERSION`, `manifest.json` `conformance_version` and
+  `schema/results.example.json` are `1.13.0`.
+
 ## 1.12.0
 
 Governing decisions: `error-handling.md` §7 (a body whose `meta.schema_version` is unsupported is poison; Redis
