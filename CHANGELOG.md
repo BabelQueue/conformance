@@ -73,8 +73,7 @@ ACTION_PLAN X-30), `error-handling.md` §3 / §6.1 / §7, `broker-bindings.md` �
   (ADR-0010/ADR-0033).
 - No section, schema or script changed; `fetch.sh`, `sync.sh` and `schema/results.schema.json` are untouched. The wire
   envelope is unchanged (`schema_version: 1`). `CONFORMANCE_VERSION`, `manifest.json` `conformance_version` and
-  `schema/results.example.json` are `1.13.0`. No tag or release asset yet: a repository pinned to 1.13.0 fails
-  `fetch.sh --check` with a 404 until the suite is released at the end of plan `2026-12-05-x29-x30`.
+  `schema/results.example.json` are `1.13.0`.
 
 ## 1.12.0
 
