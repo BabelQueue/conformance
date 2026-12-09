@@ -39,6 +39,13 @@ Lua consumes one notify token per popped message), ADR-0043, `broker-bindings.md
 - The `redis_layout` description no longer says the notify handling after a poison pop is "deliberately not pinned": it is pinned
   (above). The `pcall_poison` description and the description of the op list are updated.
 
+### Fixed
+
+- The `rabbitmq` section `description` claimed that "Laravel increments the body's attempts too". It does not:
+  `BabelQueueRabbitQueue::republish` bumps only the `x-attempts` header and passes the body through
+  `EnvelopeBody::normalize` (forbidden-key removal and the `urn` alias edit; the top-level `attempts` is not touched). The text now says the two counters can diverge and that a
+  republishing consumer counts from the larger of the header and the body. Prose only: no case, expectation or schema changes.
+
 ### Compatibility
 
 - **Additive.** No existing expectation changes except the 14 added `notify: 0`. A Redis runner that already asserts `notify` (every
