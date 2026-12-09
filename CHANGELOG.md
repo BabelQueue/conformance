@@ -5,6 +5,54 @@ All notable changes to the conformance suite. The version is `CONFORMANCE_VERSIO
 case that contradicted the contract, which a MINOR may correct and must list explicitly). The
 per-version prose history lives in `README.md` under "Suite version history".
 
+## 1.14.0
+
+Governing decisions: ADR-0044 decision 6 (a handler failure below the cap is counted and delayed), ADR-0033 A1 (the reserve
+Lua consumes one notify token per popped message), ADR-0043, `broker-bindings.md` §1.1 / §1.3 / §1.7. Plan
+`2026-12-09-x29-followup-rust-mq`, phase 07 (the Go reference runner).
+
+### Added
+
+- Block `redis_layout.legacy_retry_delay` (legacy layout), 12 cases (`retry-below-cap-rearms-with-the-lease`,
+  `retry-lease-deadline-uses-the-floor-of-now`, `retry-backoff-wins-over-the-lease`,
+  `retry-release-delay-wins-over-backoff-and-lease`, `retry-zero-release-delay-falls-through-to-backoff`,
+  `retry-zero-backoff-falls-through-to-the-lease`, `retry-backoff-wins-over-a-zero-lease`, `retry-backoff-wins-over-a-null-lease`,
+  `retry-release-delay-wins-over-a-zero-lease`, `retry-null-lease-without-delay-releases-at-once-counted`,
+  `retry-zero-lease-without-delay-releases-at-once-counted`, `retry-unknown-urn-fail-below-cap-is-rearmed`): a handler failure (or an
+  unknown URN under `fail`) below the cap leaves `:processing` with `attempts + 1` and the deadline `floor(now) + delay`, where
+  `delay` is the first of the explicit release delay, the retry backoff and `retry_after` that is greater than 0; with none of
+  them (`retry_after` null or 0, no backoff, no release delay) the item is released at once, counted. The case DSL grows additively:
+  the op `retry` (`reservation`, `trigger` `handler_fails` | `unknown_urn`, `max_attempts`, optional `on_unknown_urn`,
+  `release_delay`, `backoff`, `now`; a runner drives the SDK's real consumer path, as for `terminal`) and the expectations
+  `processing_json`, `ready_json` and the `raw_json` of a `deadlines` entry (bodies compared as parsed JSON). The rows with a positive
+  `release_delay` apply to an SDK that has an explicit failure delay option; the others report them `skip`, citing ADR-0044.
+- `expect.notify: 0` on every one of the 14 `redis_layout.pcall_poison` cases: the popped message consumed its wake-up token, so a poison
+  head leaves no token behind (`broker-bindings.md` §1.1). The expectation key already exists (`reserve`, `migrate`); no runner needs a new
+  hook for it.
+- `ci.yml` step "v1.14 sections agree with their reference oracles": every `pcall_poison` case expects `notify` equal to the seeded count
+  minus one; every `legacy_retry_delay` row is checked against an independent implementation of the delay rule (first of release delay,
+  backoff, `retry_after` greater than 0; immediate release when none) and for shape, counted attempts below the cap and the matching
+  seeded deadline.
+
+### Changed
+
+- The `redis_layout` description no longer says the notify handling after a poison pop is "deliberately not pinned": it is pinned
+  (above). The `pcall_poison` description and the description of the op list are updated.
+
+### Fixed
+
+- The `rabbitmq` section `description` claimed that "Laravel increments the body's attempts too". It does not:
+  `BabelQueueRabbitQueue::republish` bumps only the `x-attempts` header and passes the body through
+  `EnvelopeBody::normalize` (forbidden-key removal and the `urn` alias edit; the top-level `attempts` is not touched). The text now says the two counters can diverge and that a
+  republishing consumer counts from the larger of the header and the body. Prose only: no case, expectation or schema changes.
+
+### Compatibility
+
+- **Additive.** No existing expectation changes except the 14 added `notify: 0`. A Redis runner that already asserts `notify` (every
+  runner implements it for `reserve` / `migrate`) passes `pcall_poison` when its SDK's poison pop consumes the token, which the
+  contract has required since A1; an SDK whose script leaves the token behind fails the 14 cases and must be fixed. A runner claiming 1.14.0
+  must implement the op `retry` and the three `_json` expectations for the legacy layout (an SDK without a legacy layout omits the block, citing ADR-0033).
+
 ## 1.13.0
 
 Governing decisions: ADR-0044 (DLQ-disabled fate: a terminal drop is logged, SDK-side retry is bounded, the `dead_letter`

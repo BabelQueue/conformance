@@ -1350,6 +1350,105 @@ jobs:
           print(f"✓ v1.13 sections agree with their reference oracles — {total} cases")
           PY
 
+      - name: v1.14 sections agree with their reference oracles
+        run: |
+          python3 - <<'PY'
+          import json, math
+
+          manifest = json.load(open("manifest.json"))
+          rl = manifest["redis_layout"]
+          total = 0
+
+          # ---- redis_layout.pcall_poison: the poison pop consumes its notify token (ADR-0033 A1, broker-bindings 1.1) ----
+          assert "notify handling after a poison pop are deliberately not pinned" not in rl["description"], "redis_layout description must not say the poison-pop notify is unpinned"
+          for c in rl["pcall_poison"]["cases"]:
+              n = f"redis_layout.pcall_poison {c['name']!r}"
+              assert c["layout"] == "zset" and len(c["steps"]) == 1 and c["steps"][0]["op"] == "reserve", f"{n}: one reserve step, zset layout"
+              seeded = c["state"]["notify"]
+              assert seeded >= 1, f"{n}: the case must seed a notify token for the pop to consume"
+              assert c["steps"][0]["expect"]["notify"] == seeded - 1, f"{n}: expect.notify must be the seeded count minus the consumed token"
+              total += 1
+          print(f"✓ redis_layout.pcall_poison notify expectations agree with the reserve script - {len(rl['pcall_poison']['cases'])} cases")
+
+          # ---- redis_layout.legacy_retry_delay: counted and re-armed (ADR-0044 decision 6, broker-bindings 1.7) -----------
+          assert "`retry`" in rl["description"] and "processing_json" in rl["description"], "redis_layout description must document the op retry and its expectations"
+          blk = rl["legacy_retry_delay"]
+          assert set(blk) == {"description", "cases"}, f"legacy_retry_delay: members {sorted(blk)}"
+          names = [c["name"] for c in blk["cases"]]
+          assert len(names) == len(set(names)), "legacy_retry_delay: duplicate case names"
+          every = {n for k, b in rl.items() if isinstance(b, dict) and "cases" in b and k != "legacy_retry_delay" for n in (c["name"] for c in b["cases"])}
+          assert not (set(names) & every), "legacy_retry_delay: case ids must be unique across the redis_layout blocks"
+
+          def first_positive(*steps):
+              # The delay rule, written independently of the manifest: the first step greater than 0; 0, null and unset are skipped.
+              for d in steps:
+                  if d is not None and d > 0:
+                      return d
+              return None
+
+          tiers = set()
+          flags = set()
+          for c in blk["cases"]:
+              n = f"redis_layout.legacy_retry_delay {c['name']!r}"
+              assert set(c) == {"name", "source", "layout", "queue", "retry_after", "state", "steps"}, f"{n}: members {sorted(c)}"
+              assert c["layout"] == "legacy" and c["queue"] == "orders", f"{n}: layout/queue"
+              ra = c["retry_after"]
+              assert ra is None or (isinstance(ra, int) and ra >= 0), f"{n}: retry_after"
+              assert [s["op"] for s in c["steps"]] == ["retry"], f"{n}: one retry step"
+              step = c["steps"][0]
+              assert set(step) <= {"op", "reservation", "trigger", "max_attempts", "on_unknown_urn", "release_delay", "backoff", "now", "expect"} \
+                  and {"op", "reservation", "trigger", "max_attempts", "now", "expect"} <= set(step), f"{n}: retry members {sorted(step)}"
+              assert step["max_attempts"] == 3, f"{n}: max_attempts 3"
+              trigger, strategy = step["trigger"], step.get("on_unknown_urn")
+              assert (trigger, strategy) in (("handler_fails", None), ("unknown_urn", "fail")), f"{n}: trigger/strategy {(trigger, strategy)}"
+              for k in ("release_delay", "backoff"):
+                  assert step.get(k, 0) >= 0 and float(step.get(k, 0)).is_integer(), f"{n}: {k} must be a whole number of seconds"
+              # the seeded item, its deadline member and the reservation
+              assert len(c["state"]["processing"]) == 1 and len(c["state"]["deadlines"]) == 1, f"{n}: one seeded item"
+              raw, dl = c["state"]["processing"][0], c["state"]["deadlines"][0]
+              assert dl["raw"] == raw and step["reservation"] == {"token": dl["token"], "raw": raw}, f"{n}: reservation is the seeded member"
+              floor_now = math.floor(step["now"])
+              assert dl["score"] == ("+inf" if ra is None else floor_now + ra), f"{n}: the seeded deadline is floor(now) + retry_after (+inf when null)"
+              doc = json.loads(raw)
+              assert doc["meta"]["schema_version"] == 1 and doc["meta"]["queue"] == "orders" and doc["attempts"] == 0, f"{n}: a valid envelope with attempts 0"
+              assert (doc["job"] == "urn:bq:orders:created") == (trigger == "handler_fails"), f"{n}: handler_fails rows use the mapped URN, unknown_urn rows an unmapped one"
+              assert doc["attempts"] + 1 < step["max_attempts"], f"{n}: the delivery must stay below the cap"
+              nxt = dict(doc, attempts=doc["attempts"] + 1)
+              ex = step["expect"]
+              assert ex["dlq_count"] == 0, f"{n}: nothing is dead-lettered below the cap"
+              delay = first_positive(step.get("release_delay"), step.get("backoff"), ra)
+              if delay is None:
+                  assert set(ex) == {"processing", "deadlines", "ready_json", "dlq_count"}, f"{n}: immediate-release expect members {sorted(ex)}"
+                  assert ex["processing"] == [] and ex["deadlines"] == [] and ex["ready_json"] == [nxt], f"{n}: released at once with attempts + 1"
+                  tiers.add("immediate")
+                  flags.add("immediate-null" if ra is None else "immediate-zero")
+              else:
+                  assert set(ex) == {"processing_json", "deadlines", "ready_count", "dlq_count"}, f"{n}: re-arm expect members {sorted(ex)}"
+                  assert ex["processing_json"] == [nxt] and ex["ready_count"] == 0, f"{n}: re-armed in place with attempts + 1, nothing on the ready list"
+                  assert ex["deadlines"] == [{"token": "<any>", "raw_json": nxt, "score": floor_now + delay}], f"{n}: deadline must be floor(now) + {delay}"
+                  tiers.add("release_delay" if step.get("release_delay", 0) > 0 else "backoff" if step.get("backoff", 0) > 0 else "retry_after")
+                  if step["now"] != floor_now:
+                      flags.add("fractional-now")
+                  if ra == 0:
+                      flags.add("zero-lease")
+                  if ra is None:
+                      flags.add("null-lease")
+                  if step.get("release_delay") == 0 and step.get("backoff", 0) > 0:
+                      flags.add("zero-release-delay-falls-through")
+                  if step.get("backoff") == 0 and ra:
+                      flags.add("zero-backoff-falls-through")
+              if trigger == "unknown_urn":
+                  flags.add("unknown-urn")
+              total += 1
+          assert tiers == {"release_delay", "backoff", "retry_after", "immediate"}, f"legacy_retry_delay: every delay tier must be covered, got {sorted(tiers)}"
+          assert flags >= {"fractional-now", "zero-lease", "null-lease", "zero-release-delay-falls-through", "zero-backoff-falls-through",
+                           "immediate-null", "immediate-zero", "unknown-urn"}, f"legacy_retry_delay: coverage gaps, got {sorted(flags)}"
+          assert manifest["sections"]["redis_layout"] == {"scope": "redis"}, "redis_layout stays a redis section"
+          print(f"✓ redis_layout.legacy_retry_delay agrees with the ADR-0044 delay rule — {len(blk['cases'])} cases")
+
+          print(f"✓ v1.14 sections agree with their reference oracles — {total} cases")
+          PY
+
       - name: Results schema is valid and its example conforms
         run: |
           python3 - <<'PY'

@@ -517,7 +517,7 @@ blocks need a live Redis (`redis:7`). When `BQ_REQUIRE_REDIS` is set, an unreach
 **failure**, never a skip; when it is unset the runner skips the behavioural blocks and logs it.
 Each SDK's Redis transport CI sets `BQ_REQUIRE_REDIS` together with a `redis:7` service
 container. The block-level case DSL (`layout`, `state`, ordered `steps` with `now`, ops
-`push_delayed` / `migrate` / `reserve` / `release` / `ack` / `sweep` / `dead_letter` and, since 1.13.0, `terminal`; count expectations `ready_count` / `dlq_count` and, since 1.12.0, `dlq_notify_count` / `other_layout_dlq_count`; since 1.13.0 the expectation `logged`) is documented in the
+`push_delayed` / `migrate` / `reserve` / `release` / `ack` / `sweep` / `dead_letter` and, since 1.13.0, `terminal` and, since 1.14.0, `retry`; count expectations `ready_count` / `dlq_count` and, since 1.12.0, `dlq_notify_count` / `other_layout_dlq_count`; since 1.13.0 the expectation `logged`; since 1.14.0 `processing_json`, `ready_json` and the `raw_json` of a `deadlines` entry) is documented in the
 `redis_layout` section `description` of `manifest.json`; a runner therefore needs hooks that run
 the SDK's migrate and sweep steps on their own and that inject the clock. The migrate and sweep
 chunk size is 100, so the cases that exercise it only check completeness (everything moved), not
@@ -628,6 +628,22 @@ What stays outside conformance (no broker-less test): the drop log of Kafka, Rab
 Laravel (each SDK locks its warning record, its fields and its bounded retry with its own unit tests), and the
 SDK-side encode behaviour for a lone surrogate (ADR-0045 decision 4, a SHOULD).
 
+### Added in 1.14.0 (ADR-0044, ADR-0033)
+
+Version 1.14.0 locks two Redis behaviours that the Go SDK fixed and the other Redis SDKs must match (plan
+`2026-12-09-x29-followup-rust-mq`). It is a MINOR: no new section, no schema change; one new block in `redis_layout`
+and one new expectation on the existing `pcall_poison` cases. The wire envelope stays `schema_version: 1`.
+
+| Section / block | Scope | Pins |
+| :--- | :--- | :--- |
+| `redis_layout.pcall_poison`, 14 cases gain `expect.notify: 0` | `redis` | broker-bindings §1.1 / §1.3, ADR-0033 A1: the reserve Lua `LPOP`s `:notify` on the poison branch exactly as on the decodable one, because the popped message consumed its wake-up token whichever way it went. Every `pcall_poison` case seeds `notify: 1`, so the token count after the pop is 0; a poison head must not leave a stray wake-up behind. The old description said the notify handling after a poison pop was "deliberately not pinned"; that sentence is gone. **A runner asserts** the existing `notify` expectation (LLEN of `<key_prefix><queue>:notify`), which it already implements for `reserve` and `migrate`. Existing expectations are untouched. |
+| `redis_layout.legacy_retry_delay` (new block, 12 cases) | `redis` | broker-bindings §1.7 "A failed handler: counted and re-armed" and §1.3 "Below the cap", ADR-0044 decision 6: in the legacy `:processing` layout a handler failure (or an unknown URN under `fail`) below the cap is counted (`attempts + 1`) and delayed. The delay is the first of the explicit release delay, the retry backoff and `retry_after` that is greater than 0 (a 0, null or unset step falls through, a zero never wins over a later positive one); the reservation is re-armed in place with the score `floor(now) + delay`. With `retry_after` null or 0 and no other delay the item is released at once, counted. The 12 rows cover each step of the precedence, the zero and null fall-throughs, the `floor(now)` rule, the immediate release (null and 0 lease) and an unknown URN under `fail`. **A runner:** adds the op `retry` (drives the SDK's real consumer path below the cap with the clock pinned to `now`, `max_attempts` 3, `backoff` as a fixed retry delay, `release_delay` as the SDK's explicit failure delay where it has one) and the expectations `processing_json`, `ready_json` and `raw_json` in a `deadlines` entry (bodies compared as parsed JSON: only `attempts` changes). The block applies to an SDK that implements the legacy layout; the rows with a positive `release_delay` are `skip` (citing ADR-0044) in an SDK with no explicit failure delay option (Go), the `on_unknown_urn` row only applies to an SDK with the strategy option. |
+
+Compatibility: every existing expectation other than the 14 added `notify: 0` is untouched. The Go runner passes both
+additions on release. A runner built on 1.13.0 that implements `notify` already passes `pcall_poison` once its
+SDK consumes the token on the poison branch (the Laravel pop script does); a runner without the `retry` op needs it before it
+can claim 1.14.0.
+
 ## Results format (ADR-0032)
 
 A conformance run emits one `results.json`, validated by `schema/results.schema.json` (see
@@ -692,6 +708,11 @@ the block's note). The three standalone transport repos (node-adapters, `babelqu
 
 ## Suite version history
 
+- **1.14.0** — ADR-0044 / ADR-0043 follow-up (plan `2026-12-09-x29-followup-rust-mq`). Pins the notify token a poison
+  pop consumes (`redis_layout.pcall_poison`: 14 cases gain `notify: 0`) and adds the block `redis_layout.legacy_retry_delay`
+  (12 cases; the `retry` op and the `processing_json` / `ready_json` / `raw_json` expectations): in the legacy layout a handler failure
+  below the cap is counted and re-armed with the first of release delay, backoff and `retry_after` that is greater than 0, or
+  released at once when none is. No section, schema or envelope change.
 - **1.13.0** — ADR-0044 (DLQ-disabled fate, X-29) and ADR-0045 (a lone surrogate escape is poison, X-30).
   Adds the blocks `redis_layout.dlq_disabled` and `legacy_dlq_disabled` (3 cases each; the `terminal` op and the
   `logged` expectation: with the DLQ off an exhausted handler, an unknown URN under `fail` and the `dead_letter`
